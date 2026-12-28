@@ -2,6 +2,8 @@
 
 This guide runs the Windows version of Age of Empires II: Definitive Edition directly on a 16K Asahi kernel, through ARM64 Steam and a patched Proton. It contains the ready-made files, the patches behind them, a build script and tests.
 
+**On an ordinary Intel or AMD PC you do not need any of this.** Use normal Steam with GE-Proton. The patches here fix the translation from x86 to ARM and the 16K memory pages, and such a PC has neither.
+
 Unofficial and experimental. It has been tested on **one computer**: an M2 Max with Fedora Asahi Remix 44, kernel 7.3.9 (16K), in December 2026, with game build 26272505.
 
 | | State |
