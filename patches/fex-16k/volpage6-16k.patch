@@ -1,0 +1,366 @@
+diff --git i/FEXCore/Source/Interface/Core/Core.cpp w/FEXCore/Source/Interface/Core/Core.cpp
+index 12722e7..d4612e5 100644
+--- i/FEXCore/Source/Interface/Core/Core.cpp
++++ w/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1529,7 +1529,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+     // Persisted code can predate volatile-page promotion and omit the decoder's boundary/SMC policy.
+     if (Hit && !DiskCache.IsValidating() &&
+-        std::none_of(Hit->GuestPages.begin(), Hit->GuestPages.end(), [&](auto Page) { return IsVolatileCode(Page); })) {
++        std::none_of(Hit->GuestPages.begin(), Hit->GuestPages.end(), [&](auto Page) { return IsVolatileCode(Page) || !SyscallHandler->CanTrapWrites(Page); })) {
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+       if (LoadedCode.BlockBegin) {
+         for (auto& CodePage : Hit->GuestPages) {
+diff --git i/FEXCore/Source/Interface/Core/Frontend.cpp w/FEXCore/Source/Interface/Core/Frontend.cpp
+index 03d53b5..aef0880 100644
+--- i/FEXCore/Source/Interface/Core/Frontend.cpp
++++ w/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1758,6 +1758,14 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+     Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
+   }
+ 
++  // Volatile code is checked on every entry instead.
++  if (StopAtVolatileCode &&
++      std::any_of(BlockInfo.CodePages.begin(), BlockInfo.CodePages.end(), [&](auto Page) { return !CTX->SyscallHandler->CanTrapWrites(Page); })) {
++    for (auto& Block : BlockInfo.Blocks) {
++      Block.ForceFullSMCDetection = true;
++    }
++  }
++
+   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
+   if (WantsDataMasks) {
+     PruneInlinedBranchDataMasks();
+diff --git i/FEXCore/Source/Interface/Core/JIT/JIT.cpp w/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 58b2fe4..dfb4072 100644
+--- i/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ w/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -918,13 +918,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ 
+   // Fairly excessive buffer range to make sure we don't overflow
+   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
+-  const uint32_t DesiredBufferRange = AlignUp(FEXCore::Utils::FEX_PAGE_SIZE * 2 + SSACount * SSANodeMultiplier, FEXCore::Utils::FEX_PAGE_SIZE);
++  const uint32_t DesiredBufferRange = AlignUp(FEXCore::Utils::FEX_PAGE_SIZE + FEXCore::Utils::FEX_GUARD_SIZE + SSACount * SSANodeMultiplier, FEXCore::Utils::FEX_GUARD_SIZE);
+ 
+   // JIT output is first written to a temporary buffer and later relocated to the CodeBuffer.
+   // This minimizes lock contention of CodeBufferWriteMutex.
+   auto TempCodeBufferInfo = TempCodeBufferAllocator.ReownOrClaimBufferWithSize(DesiredBufferRange);
+   auto TempCodeBuffer = TempCodeBufferInfo.Ptr;
+-  const uint32_t UsableBufferRange = TempCodeBufferInfo.Size - FEXCore::Utils::FEX_PAGE_SIZE;
++  const uint32_t UsableBufferRange = TempCodeBufferInfo.Size - FEXCore::Utils::FEX_GUARD_SIZE;
+ 
+   SetBuffer(TempCodeBuffer, UsableBufferRange);
+ 
+diff --git i/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp w/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 1ee79c1..0c03a1e 100644
+--- i/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ w/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -24,8 +24,8 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
+ 
+   // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
+-  uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
+-  if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
++  uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_GUARD_SIZE);
++  if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_GUARD_SIZE,
+                                           FEXCore::Allocator::ProtectOptions::None)) {
+     LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
+   }
+diff --git i/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h w/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index dd9ce39..db56577 100644
+--- i/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ w/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -70,7 +70,7 @@ struct CodeBuffer {
+ 
+   // Returns the total number of bytes available for storing code
+   size_t UsableSize() const {
+-    return AllocatedSize - FEXCore::Utils::FEX_PAGE_SIZE;
++    return AllocatedSize - FEXCore::Utils::FEX_GUARD_SIZE;
+   }
+ 
+   // Returns the full size of the buffer, including the guard page.
+diff --git i/FEXCore/include/FEXCore/HLE/SyscallHandler.h w/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index f261758..9c9d86c 100644
+--- i/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ w/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -33,6 +33,10 @@ public:
+   virtual void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) = 0;
+ 
+   virtual void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
++  // False if the host cannot write-protect this code page, so its code has to be checked when it runs.
++  virtual bool CanTrapWrites(uint64_t Page) {
++    return true;
++  }
+   virtual void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
+   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+diff --git i/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h w/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
+index 69e410c..6a5cf8d 100644
+--- i/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
++++ w/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
+@@ -420,8 +420,8 @@ public:
+ private:
+   void* Alloc(size_t Size) override {
+     auto Ptr = FEXCore::Allocator::VirtualAlloc(Size);
+-    uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
+-    if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
++    uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_GUARD_SIZE);
++    if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_GUARD_SIZE,
+                                             FEXCore::Allocator::ProtectOptions::None)) {
+       LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
+     }
+diff --git i/FEXCore/include/FEXCore/Utils/TypeDefines.h w/FEXCore/include/FEXCore/Utils/TypeDefines.h
+index ec03ac6..99794a9 100644
+--- i/FEXCore/include/FEXCore/Utils/TypeDefines.h
++++ w/FEXCore/include/FEXCore/Utils/TypeDefines.h
+@@ -9,4 +9,6 @@ namespace FEXCore::Utils {
+ constexpr size_t FEX_PAGE_SIZE = 4096;
+ constexpr size_t FEX_PAGE_SHIFT = 12;
+ constexpr size_t FEX_PAGE_MASK = ~(FEX_PAGE_SIZE - 1);
++// A 16k host can only protect whole 16k pages, a smaller guard would silently stay accessible.
++constexpr size_t FEX_GUARD_SIZE = 16384;
+ } // namespace FEXCore::Utils
+diff --git i/Source/Windows/ARM64EC/Module.cpp w/Source/Windows/ARM64EC/Module.cpp
+index f886812..c8bb06c 100644
+--- i/Source/Windows/ARM64EC/Module.cpp
++++ w/Source/Windows/ARM64EC/Module.cpp
+@@ -596,6 +596,22 @@ void HandleImageMap(uint64_t Address, bool MainImage = false) {
+ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
+   ImageTracker->HandleImageUnmap(Address, Size);
+ }
++class ScopedCallbackDisable {
++private:
++  bool Prev;
++
++public:
++  ScopedCallbackDisable() {
++    const auto CPUArea = GetCPUArea();
++    Prev = CPUArea.Area->InSyscallCallback;
++    CPUArea.Area->InSyscallCallback = true;
++  }
++
++  ~ScopedCallbackDisable() {
++    GetCPUArea().Area->InSyscallCallback = Prev;
++  }
++};
++
+ } // namespace
+ 
+ namespace Exception {
+@@ -932,7 +948,13 @@ public:
+     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
+   }
+ 
++  bool CanTrapWrites(uint64_t Page) override {
++    return InvalidationTracker->CanTrapWrites(Page);
++  }
++
+   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
++    // Reached from JIT code without the callback flag: resetting the call-ret stack would notify us and relock CodeInvalidationMutex.
++    ScopedCallbackDisable guard;
+     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+   }
+ 
+@@ -1311,22 +1333,6 @@ NTSTATUS ProcessInit() {
+ 
+ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
+ 
+-class ScopedCallbackDisable {
+-private:
+-  bool Prev;
+-
+-public:
+-  ScopedCallbackDisable() {
+-    const auto CPUArea = GetCPUArea();
+-    Prev = CPUArea.Area->InSyscallCallback;
+-    CPUArea.Area->InSyscallCallback = true;
+-  }
+-
+-  ~ScopedCallbackDisable() {
+-    GetCPUArea().Area->InSyscallCallback = Prev;
+-  }
+-};
+-
+ // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
+ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+   auto Thread = CPUArea.ThreadState();
+@@ -1358,7 +1364,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+       if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
+-          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
++          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & ~0x3fffULL, 0x4000)) {
+         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
+         Exception::ReconstructThreadState(Thread, *NativeContext);
+         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
+diff --git i/Source/Windows/Common/CallRetStack.h w/Source/Windows/Common/CallRetStack.h
+index 215591b..fef71be 100644
+--- i/Source/Windows/Common/CallRetStack.h
++++ w/Source/Windows/Common/CallRetStack.h
+@@ -16,21 +16,21 @@ struct CallRetStackInfo {
+ CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
+   uint64_t Base = reinterpret_cast<uint64_t>(Thread->CallRetStackBase);
+   // Leave some room from the base for the default location to allow for underflows without constant exceptions
+-  return {Base - FEXCore::Utils::FEX_PAGE_SIZE, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Utils::FEX_PAGE_SIZE,
++  return {Base - FEXCore::Utils::FEX_GUARD_SIZE, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Utils::FEX_GUARD_SIZE,
+           Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4};
+ }
+ 
+ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+   // Allocate the call-ret stack with guard pages on both sides
+-  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
++  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_GUARD_SIZE,
+                                                  MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+ 
+   FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc,
+-                                  FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE);
+-  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
++                                  FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_GUARD_SIZE);
++  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_GUARD_SIZE,
+                                         FEXCore::Allocator::THPControl::Disable);
+ 
+-  Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE);
++  Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_GUARD_SIZE);
+   ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
+ 
+   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
+diff --git i/Source/Windows/Common/InvalidationTracker.cpp w/Source/Windows/Common/InvalidationTracker.cpp
+index c6b4ef4..e345e12 100644
+--- i/Source/Windows/Common/InvalidationTracker.cpp
++++ w/Source/Windows/Common/InvalidationTracker.cpp
+@@ -12,6 +12,10 @@
+ #include <winternl.h>
+ 
+ namespace FEX::Windows {
++// Wine can only write-protect whole host pages: a writable 4K neighbour keeps the rest writable.
++static constexpr uint64_t HOST_PAGE_SIZE = 0x4000;
++static constexpr uint64_t HOST_PAGE_MASK = ~(HOST_PAGE_SIZE - 1);
++
+ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads)
+   : CTX {CTX}
+   , Threads {Threads} {
+@@ -80,7 +84,9 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+       return true;
+     }
+ 
+-    return false;
++    // Code that shares a host page with this data can no longer be write-protected.
++    return ProtIsWritable(Prot) &&
++           RWXIntervals.Intersect({AlignedBase & HOST_PAGE_MASK, (AlignedBase + AlignedSize + HOST_PAGE_SIZE - 1) & HOST_PAGE_MASK});
+   }();
+ 
+   // Protection changes must reset decoder permissions, including for volatile pages. Ordinary cached entry
+@@ -224,6 +230,31 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+   }
+ }
+ 
++bool InvalidationTracker::CanTrapWrites(uint64_t Page) {
++  std::shared_lock Lock(IntervalsLock);
++  if (!RWXIntervals.Query(Page).Enclosed) {
++    return true;
++  }
++  const uint64_t Base = Page & HOST_PAGE_MASK;
++  for (uint64_t Sibling = Base; Sibling < Base + HOST_PAGE_SIZE; Sibling += FEXCore::Utils::FEX_PAGE_SIZE) {
++    if (Sibling == Page) {
++      continue;
++    }
++    if (CTX.IsVolatileCode(Sibling)) {
++      return false;
++    }
++    if (RWXIntervals.Query(Sibling).Enclosed) {
++      continue;
++    }
++    MEMORY_BASIC_INFORMATION Info;
++    if (!NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Sibling), MemoryBasicInformation, &Info, sizeof(Info), nullptr) &&
++        Info.State == MEM_COMMIT && ProtIsWritable(Info.Protect)) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
+   ProtectRWXIntervalsInternal(Address, Size, false);
+ }
+@@ -242,9 +273,10 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+     {
+       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+ 
+-      InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
++      InvalidateIntervalInternalLocked(FaultAddress & HOST_PAGE_MASK, HOST_PAGE_SIZE);
+ 
+       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
++      // Unprotecting it makes its whole host page writable.
+       ULONG TmpProt;
+       void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
+       SIZE_T TmpSize = 1;
+@@ -445,6 +477,11 @@ void InvalidationTracker::InvalidateIntervalInternal(uint64_t Address, uint64_t
+ 
+ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size) {
+   // NOTE: This assumes CodeInvalidationMutex is locked by the caller
++  if (Size < std::numeric_limits<uint64_t>::max() - HOST_PAGE_SIZE - Address) {
++    const auto End = (Address + Size + HOST_PAGE_SIZE - 1) & HOST_PAGE_MASK;
++    Address &= HOST_PAGE_MASK;
++    Size = End - Address;
++  }
+   CTX.InvalidateCodeBuffersCodeRange(Address, Size);
+   for (auto Thread : Threads) {
+     CTX.InvalidateThreadCachedCodeRange(Thread.second, Address, Size);
+@@ -452,7 +489,9 @@ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
+ }
+ 
+ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked) {
+-  const auto End = Address + Size;
++  const auto End = (Address + Size + HOST_PAGE_SIZE - 1) & HOST_PAGE_MASK;
++  Address &= HOST_PAGE_MASK;
++  Size = End - Address;
+   std::shared_lock Lock(IntervalsLock);
+ 
+   if (SMCDetectionDisabled) {
+diff --git i/Source/Windows/Common/InvalidationTracker.h w/Source/Windows/Common/InvalidationTracker.h
+index 80a332e..4bf40cf 100644
+--- i/Source/Windows/Common/InvalidationTracker.h
++++ w/Source/Windows/Common/InvalidationTracker.h
+@@ -33,6 +33,7 @@ public:
+   };
+   InvalidateContainingSectionResult InvalidateContainingSection(uint64_t Address, bool Free);
+   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
++  bool CanTrapWrites(uint64_t Page);
+   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
+   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
+ 
+diff --git i/Source/Windows/Common/JITGuardPage.h w/Source/Windows/Common/JITGuardPage.h
+index 007d498..ca440c2 100644
+--- i/Source/Windows/Common/JITGuardPage.h
++++ w/Source/Windows/Common/JITGuardPage.h
+@@ -5,13 +5,13 @@
+ 
+ namespace FEX::Windows::JITGuardPage {
+ static constexpr bool IsAddressInJITGuardPage(uintptr_t GuardPage, uintptr_t Address) {
+-  return GuardPage != 0 && Address >= GuardPage && Address < GuardPage + FEXCore::Utils::FEX_PAGE_SIZE;
++  return GuardPage != 0 && Address >= GuardPage && Address < GuardPage + FEXCore::Utils::FEX_GUARD_SIZE;
+ }
+ 
+ static_assert(!IsAddressInJITGuardPage(0, 0));
+ static_assert(IsAddressInJITGuardPage(0x1000, 0x1000));
+-static_assert(IsAddressInJITGuardPage(0x1000, 0x1fff));
+-static_assert(!IsAddressInJITGuardPage(0x1000, 0x2000));
++static_assert(IsAddressInJITGuardPage(0x1000, 0x4fff));
++static_assert(!IsAddressInJITGuardPage(0x1000, 0x5000));
+ 
+ static inline bool HandleJITGuardPage(FEXCore::Core::InternalThreadState* Thread, void* Address, uint64_t* GPRs, __uint128_t* FPRs, uint64_t* PC) {
+   if (IsAddressInJITGuardPage(Thread->JITGuardPage, reinterpret_cast<uintptr_t>(Address))) {
+diff --git i/Source/Windows/WOW64/Module.cpp w/Source/Windows/WOW64/Module.cpp
+index 8c6b7f7..16aa0ce 100644
+--- i/Source/Windows/WOW64/Module.cpp
++++ w/Source/Windows/WOW64/Module.cpp
+@@ -474,6 +474,10 @@ public:
+     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
+   }
+ 
++  bool CanTrapWrites(uint64_t Page) override {
++    return InvalidationTracker->CanTrapWrites(Page);
++  }
++
+   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+   }
